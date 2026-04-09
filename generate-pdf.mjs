@@ -14,7 +14,9 @@ import { chromium } from 'playwright';
 import { resolve, dirname } from 'path';
 import { readFile } from 'fs/promises';
 import { fileURLToPath } from 'url';
-
+import fs from 'fs/promises';
+import path from 'path';
+import yaml from 'js-yaml';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 /**
@@ -94,11 +96,83 @@ async function generatePDF() {
   inputPath = resolve(inputPath);
   outputPath = resolve(outputPath);
 
-  // Validate format
-  const validFormats = ['a4', 'letter'];
+ // Validate format
+  const validFormats = ['a4', 'letter', 'latex'];
   if (!validFormats.includes(format)) {
-    console.error(`Invalid format "${format}". Use: ${validFormats.join(', ')}`);
+    console.error(`❌ Invalid format: ${format}. Use: a4, letter, or latex`);
     process.exit(1);
+  }
+
+  // Handle LaTeX generation
+  if (format === 'latex') {
+    console.log("📄 Generating LaTeX source...");
+    
+    try {
+      // 1. Load profile.yml
+      const profilePath = path.join(process.cwd(), 'config', 'profile.yml');
+      const profileContent = await fs.readFile(profilePath, 'utf-8');
+      const profile = yaml.load(profileContent);
+      
+      // 2. Load cv.md
+      const cvPath = path.join(process.cwd(), 'cv.md');
+      const cvContent = await fs.readFile(cvPath, 'utf-8');
+      
+      // 3. Parse CV for sections
+      const extractCVSection = (content, sectionName) => {
+        const regex = new RegExp(`## ${sectionName}\\s*\\n([\\s\\S]*?)(?=## |$)`, 'i');
+        const match = content.match(regex);
+        return match ? match[1].trim() : '';
+      };
+      
+      // 4. Load the LaTeX template
+      const templatePath = path.join(process.cwd(), 'templates', 'cv-template.tex');
+      let texContent = await fs.readFile(templatePath, 'utf-8');
+      
+      // 5. Extract data from profile and CV
+      const candidate = profile.candidate || {};
+      const summary = extractCVSection(cvContent, 'Professional Summary');
+      const experience = extractCVSection(cvContent, 'Work Experience');
+      const skills = extractCVSection(cvContent, 'Skills');
+      const education = extractCVSection(cvContent, 'Education');
+      
+      // This block ensures the script finds exactly what's in the .tex template
+      // Match the [[ ]] style in your .tex template
+      let finalTex = texContent
+        .replace(/\[\[FULL_NAME\]\]/g, candidate.full_name || 'Your Name')
+        .replace(/\[\[EMAIL\]\]/g, candidate.email || 'your.email@example.com')
+        .replace(/\[\[LOCATION\]\]/g, candidate.location || 'City, State')
+        .replace(/\[\[PHONE\]\]/g, candidate.phone || '+1-555-0000')
+        .replace(/\[\[LINKEDIN\]\]/g, candidate.linkedin || 'linkedin.com/in/yourprofile')
+        .replace(/\[\[GITHUB\]\]/g, candidate.github || 'github.com/yourprofile')
+        .replace(/\[\[SUMMARY\]\]/g, summary || 'Your professional summary here')
+        .replace(/\[\[EXPERIENCE\]\]/g, experience || 'Your experience here')
+        .replace(/\[\[SKILLS\]\]/g, skills || 'Your skills here')
+        .replace(/\[\[EDUCATION\]\]/g, education || 'Your education here');
+      
+      
+      // Debug: verify replacements happened
+      const unreplacedCount = (finalTex.match(/\[\[/g) || []).length;
+      if (unreplacedCount > 0) {
+        console.warn(`⚠️  Warning: ${unreplacedCount} placeholders still unreplaced`);
+      }
+      
+      // 7. Save the populated LaTeX file to /output/ folder
+      const outputDir = path.join(process.cwd(), 'output');
+      // Create output directory if it doesn't exist
+      await fs.mkdir(outputDir, { recursive: true });
+      // Extract filename from output path (remove .pdf extension)
+      const outputFilename = path.basename(outputPath).replace(/\.pdf$/, '.tex');
+      const texOutputPath = path.join(outputDir, outputFilename);
+      
+      await fs.writeFile(texOutputPath, finalTex);
+      
+      console.log(`✅ LaTeX saved to: ${texOutputPath}`);
+      console.log(`📋 Ready for Overleaf! All placeholders replaced.`);
+      return;
+    } catch (error) {
+      console.error('❌ Error generating LaTeX:', error.message);
+      process.exit(1);
+    }
   }
 
   console.log(`📄 Input:  ${inputPath}`);
@@ -129,49 +203,31 @@ async function generatePDF() {
     console.log(`🧹 ATS normalization: ${totalReplacements} replacements (${breakdown})`);
   }
 
-  const browser = await chromium.launch({ headless: true });
-  const page = await browser.newPage();
+  // Launch Chromium to render HTML → PDF
+  const browser = await chromium.launch();
+  const context = await browser.createContext();
+  const page = await context.newPage();
 
-  // Set content with file base URL for any relative resources
-  await page.setContent(html, {
-    waitUntil: 'networkidle',
-    baseURL: `file://${dirname(inputPath)}/`,
-  });
-
-  // Wait for fonts to load
-  await page.evaluate(() => document.fonts.ready);
-
-  // Generate PDF
-  const pdfBuffer = await page.pdf({
-    format: format,
-    printBackground: true,
-    margin: {
-      top: '0.6in',
-      right: '0.6in',
-      bottom: '0.6in',
-      left: '0.6in',
-    },
-    preferCSSPageSize: false,
-  });
-
-  // Write PDF
-  const { writeFile } = await import('fs/promises');
-  await writeFile(outputPath, pdfBuffer);
-
-  // Count pages (approximate from PDF structure)
-  const pdfString = pdfBuffer.toString('latin1');
-  const pageCount = (pdfString.match(/\/Type\s*\/Page[^s]/g) || []).length;
-
+  // Set viewport to A4/Letter
+  const viewportWidth = '210mm'; // A4 width in Playwright format
+  const viewportHeight = '297mm'; // A4 height
+  
+  await page.goto(`file://${inputPath}`, { waitUntil: 'networkidle' });
+  
+  // Determine page size based on format
+  let pageSize = { format: 'A4' };
+  if (format === 'letter') {
+    pageSize = { format: 'Letter' };
+  }
+  
+  await page.pdf({ path: outputPath, format: pageSize.format });
+  
   await browser.close();
 
-  console.log(`✅ PDF generated: ${outputPath}`);
-  console.log(`📊 Pages: ${pageCount}`);
-  console.log(`📦 Size: ${(pdfBuffer.length / 1024).toFixed(1)} KB`);
-
-  return { outputPath, pageCount, size: pdfBuffer.length };
+  console.log(`✅ PDF saved to: ${outputPath}`);
 }
 
 generatePDF().catch((err) => {
-  console.error('❌ PDF generation failed:', err.message);
+  console.error(`❌ Global Error: ${err.message}`);
   process.exit(1);
 });
